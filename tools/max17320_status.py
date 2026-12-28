@@ -7,12 +7,14 @@ Never writes to the chip. Usage:
     ./max17320_status.py --bus 1
 """
 import argparse
+import ctypes
 import fcntl
 import os
 import sys
 import time
 
-I2C_SLAVE = 0x0703
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
 MAIN, NVM = 0x36, 0x0B  # registers < 0x100 at 0x36, >= 0x100 at 0x0B
 
 PROT_BITS = ["Ship", "ResDFault", "ODCP (overdischarge curr)", "UVP (undervolt)",
@@ -27,14 +29,27 @@ BATT_BITS = {15: "PermFail", 14: "OVPF", 13: "OTPF", 12: "CFETFs", 11: "DFETFs",
              10: "FETFo", 9: "LDet", 8: "ChksumF/UVPF"}
 
 
+class Msg(ctypes.Structure):  # struct i2c_msg
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+
+class Rdwr(ctypes.Structure):  # struct i2c_rdwr_ioctl_data
+    _fields_ = [("msgs", ctypes.POINTER(Msg)), ("nmsgs", ctypes.c_uint32)]
+
+
 class Chip:
     def __init__(self, bus):
         self.fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
 
     def rd(self, reg):
-        fcntl.ioctl(self.fd, I2C_SLAVE, NVM if reg >= 0x100 else MAIN)
-        os.write(self.fd, bytes([reg & 0xFF]))
-        d = os.read(self.fd, 2)
+        # One combined transfer: it also works while the kernel battery driver
+        # owns the address, and cannot be split up by the driver's own reads.
+        out = (ctypes.c_uint8 * 1)(reg & 0xFF)
+        d = (ctypes.c_uint8 * 2)()
+        addr = NVM if reg >= 0x100 else MAIN
+        msgs = (Msg * 2)(Msg(addr, 0, 1, out), Msg(addr, I2C_M_RD, 2, d))
+        fcntl.ioctl(self.fd, I2C_RDWR, Rdwr(msgs, 2))
         return d[0] | d[1] << 8
 
 
