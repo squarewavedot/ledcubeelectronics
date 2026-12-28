@@ -1,0 +1,24 @@
+// Device tree overlay for the LSM6DS3 IMU as mounted in this cube
+// (recovered from the installed cube-lsm6ds3.dtbo).
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&i2c1>;
+
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			lsm6ds3@6a {
+				compatible = "st,lsm6ds3";
+				reg = <0x6a>;
+				mount-matrix = "0", "-1", "0", "1", "0", "0", "0", "0", "1";
+			};
+		};
+	};
+};

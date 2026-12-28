@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Write the IMU mounting of the KiSS masterboard into /etc/cube/system.toml.
+# Run on the cube. Apps read it when they start.
+set -euo pipefail
+config=${1:-/etc/cube/system.toml}
+
+grep -q '^\[imu\]' "$config" || { echo "no [imu] section in $config" >&2; exit 1; }
+sudo cp -n "$config" "$config.bak-imu"
+sudo sed -i '/^\[imu\]/,/^\[[a-hj-z]/{
+    s/^xy_rotation_deg.*/xy_rotation_deg = -90.0/
+    s/^xz_rotation_deg.*/xz_rotation_deg = 0.0/
+    s/^yz_rotation_deg.*/yz_rotation_deg = 315.0/
+}' "$config"
+grep -A3 '^\[imu\]' "$config"
