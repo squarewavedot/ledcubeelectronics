@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Publish the latest buffered LSM6DS3 sample in sensor axes and SI units."""
+
+from contextlib import ExitStack
+from pathlib import Path
+import os
+import selectors
+import signal
+import struct
+import subprocess
+import time
+
+IIO = Path("/sys/bus/iio/devices")
+TRIGGER = Path("/sys/kernel/config/iio/triggers/hrtimer/cube-imu")
+LATEST = Path("/run/cube-imu/latest")
+SENSOR_RATE = 416
+TRIGGER_RATE = 220
+SCAN = struct.Struct("<3h2xq")
+
+
+def write(path, value):
+    path.write_text(f"{value}\n", encoding="ascii")
+
+
+def set_attr(cleanup, path, value):
+    old = path.read_text().strip()
+    if old != str(value):
+        write(path, value)
+        cleanup.callback(write, path, old)
+
+
+def find_devices():
+    by_parent = {}
+    for device in sorted(IIO.glob("iio:device*")):
+        name = (device / "name").read_text().strip()
+        if name in ("lsm6ds3_accel", "lsm6ds3_gyro"):
+            pair = by_parent.setdefault(device.resolve().parent, {})
+            pair[name] = device
+            if len(pair) == 2:
+                return pair["lsm6ds3_accel"], pair["lsm6ds3_gyro"]
+    raise RuntimeError("no paired LSM6DS3 IIO devices found")
+
+
+def configure(cleanup, device, sensor, trigger):
+    buffer = device / "buffer"
+    elements = device / "scan_elements"
+    current_trigger = device / "trigger/current_trigger"
+    if (buffer / "enable").read_text().strip() != "0":
+        raise RuntimeError(f"{device.name} already has an enabled buffer")
+
+    # The LSM6DS3 software-triggered scan is three LE signed 16-bit axes
+    # followed by an aligned signed 64-bit timestamp.
+    channels = [f"in_{sensor}_{axis}" for axis in "xyz"] + ["in_timestamp"]
+    layout = [
+        (int((elements / f"{channel}_index").read_text()),
+         (elements / f"{channel}_type").read_text().strip())
+        for channel in channels
+    ]
+    if layout != [(0, "le:s16/16>>0"), (1, "le:s16/16>>0"),
+                  (2, "le:s16/16>>0"), (3, "le:s64/64>>0")]:
+        raise RuntimeError(f"unsupported LSM6DS3 scan layout on {device.name}: {layout}")
+
+    scale = float((device / f"in_{sensor}_scale").read_text())
+    set_attr(cleanup, device / "sampling_frequency", SENSOR_RATE)
+    set_attr(cleanup, device / "current_timestamp_clock", "realtime")
+    for attr in elements.glob("*_en"):
+        set_attr(cleanup, attr, int(attr.name.removesuffix("_en") in channels))
+    set_attr(cleanup, buffer / "length", 16)
+    set_attr(cleanup, buffer / "watermark", 1)
+    set_attr(cleanup, current_trigger, trigger)
+    fd = os.open(Path("/dev") / device.name, os.O_RDONLY | os.O_NONBLOCK)
+    cleanup.callback(os.close, fd)
+    set_attr(cleanup, buffer / "enable", 1)
+    return fd, scale
+
+
+def publish(poll, accel_fd, gyro_fd):
+    staging = LATEST.with_suffix(".tmp")
+    pending = {}
+    # Allow one settling interval after both sensors have been enabled.
+    settled_at = time.time_ns() + 4_000_000_000 // SENSOR_RATE
+    last_publish = time.monotonic()
+    try:
+        while True:
+            for key, _ in poll.select(timeout=1):
+                scale = key.data
+                try:
+                    scans = os.read(key.fd, SCAN.size * 16)
+                except BlockingIOError:
+                    continue
+                if not scans or len(scans) % SCAN.size:
+                    raise RuntimeError("incomplete IIO scan")
+                x, y, z, timestamp = SCAN.unpack_from(scans, len(scans) - SCAN.size)
+                if timestamp < settled_at:
+                    continue
+                pending[key.fd] = (timestamp, x * scale, y * scale, z * scale)
+            if len(pending) == 2:
+                accel_time, *accel = pending[accel_fd]
+                gyro_time, *gyro = pending[gyro_fd]
+                if abs(accel_time - gyro_time) <= 1_000_000_000 // TRIGGER_RATE:
+                    values = " ".join(f"{value:.9g}" for value in [*accel, *gyro])
+                    write(staging, f"{min(accel_time, gyro_time)} {values}")
+                    staging.replace(LATEST)
+                    last_publish = time.monotonic()
+                    pending.clear()
+                else:
+                    del pending[accel_fd if accel_time < gyro_time else gyro_fd]
+            if time.monotonic() - last_publish > 1:
+                raise RuntimeError("no paired IIO samples in the last second")
+    finally:
+        staging.unlink(missing_ok=True)
+        LATEST.unlink(missing_ok=True)
+
+
+def stop(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    accel, gyro = find_devices()
+    subprocess.run(["modprobe", "iio-trig-hrtimer"], check=True)
+    if TRIGGER.exists():
+        # A forced stop can leave the named trigger attached in the kernel.
+        for device in (accel, gyro):
+            current_trigger = device / "trigger/current_trigger"
+            if current_trigger.read_text().strip() == TRIGGER.name:
+                write(device / "buffer/enable", 0)
+                write(current_trigger, "")
+        TRIGGER.rmdir()
+    with ExitStack() as cleanup:
+        TRIGGER.mkdir()
+        cleanup.callback(TRIGGER.rmdir)
+        trigger, = [p for p in IIO.glob("trigger*")
+                    if (p / "name").read_text().strip() == TRIGGER.name]
+        write(trigger / "sampling_frequency", TRIGGER_RATE)
+        poll = cleanup.enter_context(selectors.DefaultSelector())
+        accel_fd, accel_scale = configure(cleanup, accel, "accel", TRIGGER.name)
+        gyro_fd, gyro_scale = configure(cleanup, gyro, "anglvel", TRIGGER.name)
+        poll.register(accel_fd, selectors.EVENT_READ, accel_scale)
+        poll.register(gyro_fd, selectors.EVENT_READ, gyro_scale)
+        print(f"Triggering {accel.name} and {gyro.name} at {TRIGGER_RATE} Hz", flush=True)
+        publish(poll, accel_fd, gyro_fd)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

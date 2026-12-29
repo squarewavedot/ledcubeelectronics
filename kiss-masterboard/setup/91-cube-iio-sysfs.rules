@@ -8,13 +8,10 @@
 # cube-app is a member of the "cubed" group (see cube-app@.service
 # SupplementaryGroups), so group-write for that group is sufficient.
 #
-# Also pin the ODR to 416 Hz (the driver's max, see sampling_frequency_available)
-# on every (re)probe. st_lsm6dsx_read_oneshot() sleeps 3-4x the current sample
-# period on every raw sysfs read before returning data (see st_lsm6dsx_core.c),
-# so at the 12.5 Hz power-on default a single-axis raw read costs ~850ms; at
-# 416 Hz it's ~30ms. Measured I2C bus duty cycle at 416 Hz is ~6% (100kHz bus,
-# ~2ms of actual wire time per ~33ms read cycle) — nowhere near saturating the
-# bus, so there's no reason to run slower than the driver's ceiling.
+# Request 416 Hz on every (re)probe for apps using the legacy sysfs path.
+# st_lsm6dsx_read_oneshot() waits 3–4 sample periods per axis. At 416 Hz on
+# this board, a raw read takes about 12 ms for one axis or 36 ms for all three.
+# cube-imu.service configures its own ODR and uses buffered reads.
 ACTION=="add", SUBSYSTEM=="iio", \
     RUN+="/usr/bin/chgrp cubed /sys%p/sampling_frequency", \
     RUN+="/usr/bin/chmod 664 /sys%p/sampling_frequency", \
