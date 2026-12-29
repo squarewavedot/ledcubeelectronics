@@ -1,0 +1,17 @@
+[Unit]
+Description=Buffered KiSS masterboard IMU
+After=systemd-udev-trigger.service sys-kernel-config.mount
+Requires=sys-kernel-config.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/cube-imu-sampler
+RuntimeDirectory=cube-imu
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
